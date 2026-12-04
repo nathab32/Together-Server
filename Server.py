@@ -1,7 +1,8 @@
 import time
 import os
+import io
 import wave
-from flask import Flask, request, send_from_directory, jsonify, abort
+from flask import Flask, request, send_from_directory, jsonify, abort, send_file
 import sqlite3
 import bcrypt
 from functools import wraps
@@ -10,13 +11,13 @@ from datetime import datetime
 import noisereduce as nr
 import numpy as np
 from scipy.signal import butter, lfilter, find_peaks
+from scipy.io import wavfile
+import subprocess
 
 load_dotenv()
 
 # --- CONFIGURATION ---
 
-# TOPIC_CONTROL = "esp32/audio/control"
-# CLIENT_ID = "linux_audio_hub"
 
 app = Flask(__name__)
 
@@ -24,11 +25,81 @@ UPLOAD_FOLDER = "uploads"
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
 
-SAMPLE_RATE = 16000
+SAMPLE_RATE = 44100
 NUM_CHANNELS = 1
 BITS_PER_SAMPLE = 16
 
 # --- AUDIO PROCESSING ---
+def create_adpcm_wav_header(data_size, sample_rate=16000, num_channels=1, block_align=128):
+    """Generates a valid 48-byte RIFF/WAV header for raw IMA ADPCM data."""
+    bits_per_sample = 4
+    
+    # Calculate samples per block for IMA ADPCM:
+    # Header per channel is 4 bytes (contains 1 sample).
+    # Remaining bytes contain 2 samples per byte.
+    header_bytes_per_channel = 4
+    payload_bytes_per_block = block_align - (header_bytes_per_channel * num_channels)
+    samples_per_block = 1 + (payload_bytes_per_block * 2) // num_channels
+    
+    # Calculate correct byte rate
+    byte_rate = (sample_rate * block_align) // samples_per_block
+
+    header = bytearray()
+    
+    # RIFF Chunk Descriptor
+    header.extend(b'RIFF')
+    # Header size without RIFF/WAVE tags (40) + data_size
+    header.extend((40 + data_size).to_bytes(4, 'little'))
+    header.extend(b'WAVE')
+    
+    # fmt Subchunk (20 bytes total for ADPCM)
+    header.extend(b'fmt ')
+    header.extend((20).to_bytes(4, 'little'))          # Subchunk1Size (20 bytes)
+    header.extend((17).to_bytes(2, 'little'))          # AudioFormat (17 = IMA ADPCM)
+    header.extend(num_channels.to_bytes(2, 'little'))
+    header.extend(sample_rate.to_bytes(4, 'little'))
+    header.extend(byte_rate.to_bytes(4, 'little'))
+    header.extend(block_align.to_bytes(2, 'little'))
+    header.extend(bits_per_sample.to_bytes(2, 'little'))
+    header.extend((2).to_bytes(2, 'little'))           # Extra format bytes size
+    header.extend(samples_per_block.to_bytes(2, 'little')) # Samples per block
+    
+    # data Subchunk
+    header.extend(b'data')
+    header.extend(data_size.to_bytes(4, 'little'))
+    
+    return header
+
+def align_adpcm_payload(wav_bytes, payload_offset=1024):
+    if wav_bytes[:4] != b'RIFF' or wav_bytes[8:12] != b'WAVE':
+        raise ValueError('FFmpeg output is not a RIFF/WAV file')
+
+    data_header_offset = None
+    chunk_offset = 12
+    while chunk_offset + 8 <= len(wav_bytes):
+        chunk_id = wav_bytes[chunk_offset:chunk_offset + 4]
+        chunk_size = int.from_bytes(wav_bytes[chunk_offset + 4:chunk_offset + 8], 'little')
+        if chunk_id == b'data':
+            data_header_offset = chunk_offset
+            break
+        chunk_offset += 8 + chunk_size + (chunk_size % 2)
+
+    if data_header_offset is None:
+        raise ValueError('WAV file does not contain a data chunk')
+    if data_header_offset + 8 >= payload_offset:
+        return wav_bytes
+
+    junk_chunk_size = payload_offset - data_header_offset - 16
+    if junk_chunk_size < 0 or junk_chunk_size % 2:
+        raise ValueError('Requested ADPCM payload offset is not properly aligned')
+
+    junk_chunk = b'JUNK' + junk_chunk_size.to_bytes(4, 'little') + bytes(junk_chunk_size)
+    aligned_wav = wav_bytes[:data_header_offset] + junk_chunk + wav_bytes[data_header_offset:]
+    riff_size = len(aligned_wav) - 8
+    # print(riff_size)
+    aligned_wav = aligned_wav[:4] + riff_size.to_bytes(4, 'little') + aligned_wav[8:]
+    return aligned_wav
+
 def trim_peaks(audio, padding_time=0.25, threshold_db=-40.0, min_time=1):
     """Trims leading and trailing silence/clicks based on a dB threshold."""
     # Convert threshold in dB to linear amplitude
@@ -206,6 +277,40 @@ def submit_prompt():
 @app.route('/<path:filename>', methods=['GET'])
 @requires_auth
 def download_file(filename):
+    file_path = os.path.join(UPLOAD_FOLDER, filename)
+    if not os.path.exists(file_path):
+        return "Not found", 404
+
+    want_adpcm = request.args.get('format', '').lower() == 'adpcm'
+
+    if want_adpcm:
+        # return send_from_directory(UPLOAD_FOLDER, 'output.wav')
+        cmd = [
+            'ffmpeg',
+            '-y',
+            '-i', file_path,
+            '-acodec', 'adpcm_ima_wav',
+            '-ar', str(SAMPLE_RATE),
+            '-ac', str(NUM_CHANNELS),
+            '-f', 'wav',
+            'pipe:1'
+        ]
+
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+            adpcm_wav = align_adpcm_payload(result.stdout)
+            wav_buffer = io.BytesIO(adpcm_wav)
+
+            return send_file(
+                wav_buffer,
+                mimetype='audio/wav',
+                as_attachment=True,
+                download_name=filename
+            )
+            
+        except subprocess.CalledProcessError as e:
+            print(f"[FFMPEG ENCODE ERROR]: {e.stderr.decode('utf-8', errors='ignore')}")
+            return "Encoding error", 500
     return send_from_directory(UPLOAD_FOLDER, filename)
 
 
@@ -217,6 +322,7 @@ def upload_audio():
     timestamp = int(time.time())
     filename = f"audio_{username}_{timestamp}.wav"
     save_path = os.path.join(UPLOAD_FOLDER, filename)
+    temp_path = os.path.join(UPLOAD_FOLDER, 'temp_' + filename)
     
     try:
         # Read all incoming chunks into a bytearray
@@ -231,9 +337,41 @@ def upload_audio():
                 print(f"[STREAM ERROR] Failed while reading chunk from ESP32: {stream_err}")
                 print(f"[DEBUG] Last received partial data (last 100 bytes): {raw_data[-100:] if len(raw_data) >= 100 else raw_data}")
                 raise stream_err
+            
+        # wav_header = create_adpcm_wav_header(len(raw_data), sample_rate=SAMPLE_RATE)
+        # adpcm_data = wav_header + raw_data
 
+        with open(save_path, 'wb') as f:
+            f.write(raw_data)
+        
+        cmd = [
+            'ffmpeg',
+            '-i', save_path,
+            '-acodec', 'pcm_s16le',
+            temp_path
+        ]
+
+        pcm_bytes = bytearray()
+        try:
+            subprocess.run(cmd, check=True)
+            print(f"Success! Converted adpcm bytes to PCM bytes.")
+
+            with wave.open(temp_path, 'rb') as f:
+                num_frames = f.getnframes()
+                pcm_bytes = f.readframes(num_frames)
+
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            else:
+                print(f'{temp_path} does not exist')
+        except subprocess.CalledProcessError as e:
+            print("FFmpeg Error:")
+            print(e.stderr.decode('utf-8', errors='ignore'))
+            return jsonify({"error": str(e)}), 500
+
+        
         # Convert bytes to a NumPy array (16-bit signed integers)
-        audio_array = np.frombuffer(raw_data, dtype=np.int16)
+        audio_array = np.frombuffer(pcm_bytes, dtype=np.int16)
 
         # normalize data to -1 to 1
         audio_float = audio_array.astype(np.float32) / 32768.0
@@ -251,28 +389,11 @@ def upload_audio():
             prop_decrease=0.75,
             n_fft=512
         )
-
         
 
         audio_float = normalize(audio_float, target_peak_db=-3.0)
         audio_array = (np.clip(audio_float, -1.0, 1.0) * 32768.0).astype(np.int16)
 
-        # Apply loudness correction
-        # try:
-        #     meter = pyln.Meter(SAMPLE_RATE)
-        #     loudness = meter.integrated_loudness(filtered_audio)
-            
-        #     if not np.isnan(loudness) and loudness > -70.0:
-        #         normalized_float = pyln.normalize.loudness(filtered_audio, loudness, -10.0)
-
-        #         peak = np.max(np.abs(normalized_float))
-        #         if peak > 1.0:
-        #             normalized_float = normalized_float / peak
-        #         audio_array = (np.clip(normalized_float, -1.0, 1.0) * 32768.0).astype(np.int16)
-        #     else:
-        #         audio_array = (np.clip(filtered_audio, -1.0, 1.0) * 32768.0).astype(np.int16)
-        # except Exception:
-        #     audio_array = (np.clip(filtered_audio, -1.0, 1.0) * 32768.0).astype(np.int16)
 
         # Save the cleaned audio to the WAV file
         with wave.open(save_path, 'wb') as wav_file:

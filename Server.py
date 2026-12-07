@@ -417,39 +417,6 @@ def upload_audio():
     except Exception as e:
         print(f"[ERROR] Failed to process file: {e}")
         return jsonify({"error": str(e)}), 500
-# def upload_audio():
-#     username = request.authorization.username
-#     today = datetime.now().strftime("%Y-%m-%d")
-#     # Save with a timestamp to avoid overwrites
-#     timestamp = int(time.time())
-#     filename = f"audio_{username}_{timestamp}.wav"
-#     save_path = os.path.join(UPLOAD_FOLDER, filename)
-    
-#     try:
-#         raw_data = bytearray()
-#         with wave.open(save_path, 'wb') as wav_file:
-#             wav_file.setnchannels(NUM_CHANNELS)
-#             wav_file.setsampwidth(BITS_PER_SAMPLE // 8)
-#             wav_file.setframerate(SAMPLE_RATE)
-
-#             frames = 0
-#             while True:
-#                 chunk = request.stream.read(4096)
-#                 if not chunk: break
-#                 raw_data.extend(chunk)
-#                 wav_file.writeframes(chunk)
-#                 frames += len(chunk) // 2
-#         duration = frames / SAMPLE_RATE
-#         conn = sqlite3.connect('data.db')
-#         c = conn.cursor()
-#         c.execute("INSERT INTO submissions (username, filename, date, timestamp, duration) VALUES (?, ?, ?, ?, ?)", (username, filename, today, timestamp, duration))
-#         conn.commit()
-#         conn.close()
-#         print(f"[SERVER] Received raw PCM and saved to: {save_path}")
-#         return jsonify({"message": "File uploaded successfully", "filename": filename}), 200
-#     except Exception as e:
-#         print(f"[ERROR] Failed to save file: {e}")
-#         return jsonify({"error": str(e)}), 500
 
 def init_db():
     conn = sqlite3.connect('data.db')
@@ -467,6 +434,16 @@ def init_db():
                 )''')
     conn.commit()
     conn.close()
+
+@app.route('/latest.txt', methods=['GET'])
+@requires_auth
+def get_latest():
+    return send_from_directory('OTA_Update', 'latest.txt')
+
+@app.route('/firmware.bin', methods=['GET'])
+@requires_auth
+def get_firmware():
+    return send_from_directory('OTA_Update', 'firmware.bin')
 
 # --- MAIN EXECUTION ---
 if __name__ == '__main__':
